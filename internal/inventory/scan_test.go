@@ -557,6 +557,23 @@ func TestSanitizeURL(t *testing.T) {
 	}
 }
 
+func TestSourcesRollUpChildLoads(t *testing.T) {
+	inv := newFixture(t).scan(t)
+	checked := 0
+	for _, n := range inv.Nodes {
+		if n.Type != TypeSource || n.Group != "marketplaces" {
+			continue
+		}
+		checked++
+		if n.Loads[AppClaudeCode] != "on" {
+			t.Errorf("source %s claude_code=%q want on", n.ID, n.Loads[AppClaudeCode])
+		}
+	}
+	if checked == 0 {
+		t.Fatal("fixture has no marketplace sources")
+	}
+}
+
 func TestDuplicateFamiliesAreReadable(t *testing.T) {
 	ms := commandKey(`node`, []string{`C:\p\node_modules\@softeria\ms-365-mcp-server\dist\index.js`, "--org-mode", "--enabled-tools", "^(?!(send-mail))"})
 	if ms != "node c:/p/node_modules/@softeria/ms-365-mcp-server/dist/index.js" || familyOf(ms) != "@softeria/ms-365-mcp-server" {

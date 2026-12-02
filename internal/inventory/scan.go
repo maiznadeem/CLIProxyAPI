@@ -53,6 +53,7 @@ func Scan(o Options) (*Inventory, error) {
 	runSizeJobs(s.jobs, o.SizeBudget)
 	s.flagHeavy()
 	s.flagDuplicates()
+	s.rollUpSourceLoads()
 
 	inv := &Inventory{Nodes: s.nodes, Edges: s.edges, Apps: []App{}}
 	if inv.Nodes == nil {
@@ -888,6 +889,50 @@ func allSynced(g []*Node) bool {
 		}
 	}
 	return true
+}
+
+// rollUpSourceLoads gives a source that has no load state of its own the
+// combined state of its direct children for each app: on if any child loads,
+// off if children exist there but all are blocked, n/a otherwise.
+func (s *scanner) rollUpSourceLoads() {
+	kids := map[string][]*Node{}
+	for _, e := range s.edges {
+		if c := s.idx[e[1]]; c != nil {
+			kids[e[0]] = append(kids[e[0]], c)
+		}
+	}
+	for _, n := range s.nodes {
+		if n.Type != TypeSource {
+			continue
+		}
+		set := false
+		for _, v := range n.Loads {
+			if v != "na" {
+				set = true
+				break
+			}
+		}
+		if set || len(kids[n.ID]) == 0 {
+			continue
+		}
+		loads := map[string]string{}
+		for app := range n.Loads {
+			loads[app] = "na"
+		}
+		for _, c := range kids[n.ID] {
+			for app, v := range c.Loads {
+				switch {
+				case v == "on":
+					loads[app] = "on"
+				case v == "off" && loads[app] != "on":
+					loads[app] = "off"
+				case loads[app] == "":
+					loads[app] = "na"
+				}
+			}
+		}
+		n.Loads = loads
+	}
 }
 
 func (s *scanner) flagDuplicates() {
