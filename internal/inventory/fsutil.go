@@ -135,19 +135,67 @@ func parseFront(txt string) map[string]string {
 	return meta
 }
 
-// sanitizeURL drops userinfo, query and fragment. changed reports whether
-// anything secret-bearing was removed.
+const redacted = "[redacted]"
+
+var (
+	userinfoRe     = regexp.MustCompile(`://[^/?#\s]*@`)
+	secretPrefixRe = regexp.MustCompile(`(?i)^(sk-|sk_|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|xox[abprs]-|ya29\.|eyJ|AKIA|AIza)`)
+)
+
+// looksOpaque reports whether a single value reads like a credential: a known
+// key prefix, or a long run of letters and digits with few separators (paths,
+// package names and kebab-case words have many). UUIDs are left alone.
+func looksOpaque(v string) bool {
+	if secretPrefixRe.MatchString(v) {
+		return true
+	}
+	if len(v) < 24 || strings.ContainsAny(v, `/\ :@`) {
+		return false
+	}
+	letters, digits, seps := 0, 0, 0
+	for _, r := range v {
+		switch {
+		case r >= '0' && r <= '9':
+			digits++
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			letters++
+		case r == '-' || r == '_' || r == '.':
+			seps++
+		case r == '+' || r == '=':
+		default:
+			return false
+		}
+	}
+	return letters > 0 && digits > 0 && seps <= 2
+}
+
+// sanitizeURL drops userinfo, query and fragment, and redacts path segments
+// that look like credentials. It fails closed: a value that contains "://"
+// but does not parse is redacted whole. changed reports whether anything was
+// removed.
 func sanitizeURL(raw string) (clean string, changed bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" {
-		if i := strings.IndexAny(raw, "?#"); i >= 0 {
-			return raw[:i], true
+	if err != nil || u.Scheme == "" || u.Opaque != "" {
+		if strings.Contains(raw, "://") {
+			return redacted, true
 		}
-		return raw, false
+		s := userinfoRe.ReplaceAllString(raw, "://")
+		if i := strings.IndexAny(s, "?#"); i >= 0 {
+			s = s[:i]
+		}
+		return s, s != raw
 	}
 	changed = u.RawQuery != "" || u.User != nil || u.Fragment != ""
-	u.RawQuery, u.Fragment, u.User = "", "", nil
-	return u.String(), changed
+	u.RawQuery, u.Fragment, u.User, u.RawFragment = "", "", nil, ""
+	segs := strings.Split(u.Path, "/")
+	for i, seg := range segs {
+		if looksOpaque(seg) {
+			segs[i] = redacted
+			changed = true
+		}
+	}
+	// Built by hand so the marker is not percent-encoded.
+	return u.Scheme + "://" + u.Host + strings.Join(segs, "/"), changed
 }
 
 // findSkillDirs finds folders holding a SKILL.md below root. Symlinked folders

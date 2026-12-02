@@ -76,6 +76,12 @@ func secretArgs(args []string) (kept []string, masked int) {
 				masked++
 			}
 			a = clean
+		} else if k, v, ok := strings.Cut(a, "="); ok && looksOpaque(v) {
+			masked++
+			a = k + "=" + redacted
+		} else if looksOpaque(a) {
+			masked++
+			a = redacted
 		}
 		kept = append(kept, a)
 	}
@@ -128,14 +134,20 @@ func summarizeMCP(s rawServer) mcpInfo {
 		}
 		return info
 	}
-	kept, m := secretArgs(s.Args)
+	// A command string may carry its own arguments ("npx foo --token x").
+	// Keep the program, and run the rest through the same filter as Args.
+	cmd, inline := s.Command, []string(nil)
+	if fields := strings.Fields(s.Command); len(fields) > 1 && !isFile(s.Command) {
+		cmd, inline = fields[0], fields[1:]
+	}
+	kept, m := secretArgs(append(inline, s.Args...))
 	info.Masked += m
 	shown := kept
 	if len(shown) > 4 {
 		shown = shown[:4]
 	}
-	info.Target = truncate(strings.TrimSpace(strings.Join(append([]string{s.Command}, shown...), " ")), 160)
-	info.DupKey = commandKey(s.Command, kept)
+	info.Target = truncate(strings.TrimSpace(strings.Join(append([]string{cmd}, shown...), " ")), 160)
+	info.DupKey = commandKey(cmd, kept)
 	return info
 }
 

@@ -543,11 +543,28 @@ func TestSanitizeURL(t *testing.T) {
 		{"https://user:pw@h.example/p", "https://h.example/p", true},
 		{"https://h.example/p", "https://h.example/p", false},
 		{"h.example/p?k=v", "h.example/p", true},
+		// Credentials in the path are redacted; ordinary segments stay.
+		{"https://hooks.example/services/T0123ABCD/xoxb-123-abc", "https://hooks.example/services/T0123ABCD/[redacted]", true},
+		{"https://mcp.example/u/a8F3kQ9zL2mN7pR4tV6wX1yB/mcp", "https://mcp.example/u/[redacted]/mcp", true},
+		{"https://mcp.example/12345678-1234-1234-1234-123456789abc/mcp", "https://mcp.example/12345678-1234-1234-1234-123456789abc/mcp", false},
+		// Unparseable values that still look like URLs fail closed.
+		{"https://user:pw@h ex%zz/p", "[redacted]", true},
 	} {
 		got, changed := sanitizeURL(tc.in)
 		if got != tc.want || changed != tc.changed {
 			t.Errorf("sanitizeURL(%q) = %q,%v want %q,%v", tc.in, got, changed, tc.want, tc.changed)
 		}
+	}
+}
+
+func TestOpaqueArgsAndInlineCommandAreMasked(t *testing.T) {
+	kept, masked := secretArgs([]string{"ghp_abcdefghijklmnop1234", "--opt=Zq8vN3mK5pL7rT9wX2yA4bC6", "a8F3kQ9zL2mN7pR4tV6wX1yB", "@playwright/mcp@latest", "playwright-chrome-maiznadeem616-gmail-com"})
+	if strings.Join(kept, " ") != "[redacted] --opt=[redacted] [redacted] @playwright/mcp@latest playwright-chrome-maiznadeem616-gmail-com" || masked != 3 {
+		t.Errorf("kept=%v masked=%d", kept, masked)
+	}
+	info := summarizeMCP(rawServer{Command: "npx some-mcp --token SECRETINLINE a8F3kQ9zL2mN7pR4tV6wX1yB"})
+	if strings.Contains(info.Target, "SECRETINLINE") || strings.Contains(info.Target, "a8F3kQ9z") || info.Target != "npx some-mcp [redacted]" || info.Masked != 2 {
+		t.Errorf("inline command target=%q masked=%d", info.Target, info.Masked)
 	}
 }
 
