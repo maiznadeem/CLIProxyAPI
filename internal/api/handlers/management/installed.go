@@ -3,6 +3,7 @@ package management
 import (
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -31,8 +32,16 @@ func newInstalledCache(scan func() (*inventory.Inventory, error), now func() tim
 	return &installedCache{scan: scan, now: now}
 }
 
+// installedAuthDir is set from the handler's config on each request so the scan
+// can name claude.ai sync accounts from this proxy's own Claude credentials.
+var installedAuthDir atomic.Value
+
 var defaultInstalledCache = newInstalledCache(func() (*inventory.Inventory, error) {
-	return inventory.Scan(inventory.DefaultOptions())
+	o := inventory.DefaultOptions()
+	if dir, ok := installedAuthDir.Load().(string); ok {
+		o.ProxyAuthDir = dir
+	}
+	return inventory.Scan(o)
 }, time.Now)
 
 func (c *installedCache) cached() ([]byte, bool) {
@@ -86,5 +95,8 @@ func (c *installedCache) handle(ctx *gin.Context) {
 // Code plugins, skills, MCP servers and so on) as a read-only graph. Secret
 // values are never included. `?refresh=1` bypasses the 60 s cache.
 func (h *Handler) GetInstalled(c *gin.Context) {
+	if h != nil && h.cfg != nil {
+		installedAuthDir.Store(h.cfg.AuthDir)
+	}
 	defaultInstalledCache.handle(c)
 }

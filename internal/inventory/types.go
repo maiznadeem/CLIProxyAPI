@@ -123,12 +123,15 @@ type Offered struct {
 // Options points the scanner at the directories to read. Every field can be
 // replaced so tests can use a temporary fixture tree.
 type Options struct {
-	Home       string        // user home directory
-	AppData    string        // per-user app config root (%APPDATA% on Windows)
-	ClaudeDir  string        // Claude Code config dir (CLAUDE_CONFIG_DIR or ~/.claude)
-	CodexDir   string        // Codex home (CODEX_HOME or ~/.codex)
-	SizeBudget time.Duration // total time allowed for disk-size walks
-	Now        func() time.Time
+	Home      string // user home directory
+	AppData   string // per-user app config root (%APPDATA% on Windows)
+	ClaudeDir string // Claude Code config dir (CLAUDE_CONFIG_DIR or ~/.claude)
+	CodexDir  string // Codex home (CODEX_HOME or ~/.codex)
+	// ProxyAuthDir is this proxy's credential folder. Only the account id and
+	// email of claude-*.json files are read, to name claude.ai sync buckets.
+	ProxyAuthDir string
+	SizeBudget   time.Duration // total time allowed for disk-size walks
+	Now          func() time.Time
 }
 
 // DefaultOptions resolves the directories from the process environment.

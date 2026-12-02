@@ -30,6 +30,28 @@ type scanner struct {
 	apps    map[string]string // app id -> config path when installed
 	t3      bool
 	over    map[string]any // t3-claude-overrides.json
+	emails  map[string]string
+}
+
+// proxyAccountEmails maps Claude account ids to emails from this proxy's own
+// claude-*.json credentials. Only those two fields are read; tokens are not.
+func (s *scanner) proxyAccountEmails() map[string]string {
+	if s.emails != nil {
+		return s.emails
+	}
+	s.emails = map[string]string{}
+	if s.o.ProxyAuthDir == "" {
+		return s.emails
+	}
+	files, _ := filepath.Glob(filepath.Join(s.o.ProxyAuthDir, "claude-*.json"))
+	for _, f := range files {
+		m := readMap(f)
+		id, email := strings.ToLower(asStr(m["account_uuid"])), asStr(m["email"])
+		if id != "" && email != "" {
+			s.emails[id] = email
+		}
+	}
+	return s.emails
 }
 
 // Scan reads the agent tooling under the directories in o. A missing app or
@@ -650,9 +672,13 @@ func (s *scanner) syncBuckets(c *claudeCtx, acct map[string]any) {
 		label := "claude.ai user " + truncate(user, 8)
 		email := ""
 		if asStr(acct["accountUuid"]) == user {
-			if email = asStr(acct["emailAddress"]); email != "" {
-				label = email
-			}
+			email = asStr(acct["emailAddress"])
+		}
+		if email == "" {
+			email = s.proxyAccountEmails()[strings.ToLower(user)]
+		}
+		if email != "" {
+			label = email
 		}
 		src := s.source("src:sync:"+base, label, "sync", "claude_ai_sync", bucket)
 		src.Facts["organization"] = truncate(org, 8)

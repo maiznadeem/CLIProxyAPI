@@ -301,6 +301,22 @@ func TestScanHeavyMarketplaceFlag(t *testing.T) {
 	}
 }
 
+func TestProxyAccountEmailsReadsOnlyIDAndEmail(t *testing.T) {
+	dir := t.TempDir()
+	body := `{"account_uuid":"ABCD-1","email":"a@example.org","access_token":"SECRETACCESS","refresh_token":"SECRETREFRESH"}`
+	if err := os.WriteFile(filepath.Join(dir, "claude-x.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "codex-y.json"), []byte(`{"account_uuid":"zz","email":"no@example.org"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &scanner{o: Options{ProxyAuthDir: dir}}
+	got := s.proxyAccountEmails()
+	if len(got) != 1 || got["abcd-1"] != "a@example.org" {
+		t.Errorf("emails=%v", got)
+	}
+}
+
 func TestScanSyncBucket(t *testing.T) {
 	inv := newFixture(t).scan(t)
 	src := nodeByID(t, inv, "src:sync:orgabcd1234_user12345678")
