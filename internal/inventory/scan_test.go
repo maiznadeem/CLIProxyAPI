@@ -557,6 +557,24 @@ func TestSanitizeURL(t *testing.T) {
 	}
 }
 
+func TestDuplicateFamiliesAreReadable(t *testing.T) {
+	ms := commandKey(`node`, []string{`C:\p\node_modules\@softeria\ms-365-mcp-server\dist\index.js`, "--org-mode", "--enabled-tools", "^(?!(send-mail))"})
+	if ms != "node c:/p/node_modules/@softeria/ms-365-mcp-server/dist/index.js" || familyOf(ms) != "@softeria/ms-365-mcp-server" {
+		t.Errorf("ms365 key=%q family=%q", ms, familyOf(ms))
+	}
+	for key, want := range map[string]string{
+		"node mcp:outlook-attachments@toolkit:/server/index.mjs": "outlook-attachments",
+		"python g:/x/ezsfs-mcp/ezsfs_mcp.py":                     "ezsfs_mcp",
+		"node c:/tools/weather/index.js":                         "weather",
+		"@playwright/mcp":                                        "playwright",
+		"mcp.figma.com/mcp":                                      "mcp.figma.com",
+	} {
+		if got := familyOf(key); got != want {
+			t.Errorf("familyOf(%q)=%q want %q", key, got, want)
+		}
+	}
+}
+
 func TestOpaqueArgsAndInlineCommandAreMasked(t *testing.T) {
 	kept, masked := secretArgs([]string{"ghp_abcdefghijklmnop1234", "--opt=Zq8vN3mK5pL7rT9wX2yA4bC6", "a8F3kQ9zL2mN7pR4tV6wX1yB", "@playwright/mcp@latest", "playwright-chrome-maiznadeem616-gmail-com"})
 	if strings.Join(kept, " ") != "[redacted] --opt=[redacted] [redacted] @playwright/mcp@latest playwright-chrome-maiznadeem616-gmail-com" || masked != 3 {

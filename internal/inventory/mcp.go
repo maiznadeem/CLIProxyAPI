@@ -199,12 +199,35 @@ func commandKey(cmd string, args []string) string {
 		}
 		return first
 	}
-	return base + " " + strings.ToLower(strings.ReplaceAll(strings.Join(positional, " "), "\\", "/"))
+	// The script is what identifies the server; later positionals are options
+	// (account names, tool filters) that differ between copies of the same thing.
+	return base + " " + first
 }
+
+var genericScripts = map[string]bool{"index": true, "main": true, "server": true, "cli": true, "app": true, "run": true}
 
 // familyOf gives a short readable name for a duplicate group key.
 func familyOf(key string) string {
-	if strings.Contains(key, " ") {
+	if _, script, ok := strings.Cut(key, " "); ok {
+		if _, pkg, found := strings.Cut(script, "node_modules/"); found {
+			parts := strings.Split(pkg, "/")
+			if strings.HasPrefix(parts[0], "@") && len(parts) > 1 {
+				return parts[0] + "/" + parts[1]
+			}
+			return parts[0]
+		}
+		if rest, ok := strings.CutPrefix(script, "mcp:"); ok { // ${CLAUDE_PLUGIN_ROOT}, resolved by mcpNode
+			name, _, _ := strings.Cut(rest, "@")
+			return name
+		}
+		dir, file := filepath.Split(strings.TrimRight(script, "/"))
+		stem := strings.TrimSuffix(file, filepath.Ext(file))
+		if genericScripts[stem] && dir != "" {
+			stem = filepath.Base(strings.TrimRight(dir, "/"))
+		}
+		if stem != "" && stem != "." {
+			return stem
+		}
 		return key
 	}
 	k := key

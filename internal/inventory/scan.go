@@ -160,7 +160,10 @@ func (s *scanner) mcpNode(id, name string, raw rawServer, definedIn string) *Nod
 	if !info.Valid {
 		n.Flags = append(n.Flags, Flag{Level: "bad", Code: FlagMCPConfigInvalid})
 	} else if info.DupKey != "" {
-		s.dupKeys[n.ID] = info.DupKey
+		// ${CLAUDE_PLUGIN_ROOT} differs per plugin; resolve it to the plugin so two
+		// plugins' unrelated server/index.mjs files are not called duplicates.
+		key := strings.ReplaceAll(info.DupKey, "${claude_plugin_root}", strings.TrimSuffix(id, name))
+		s.dupKeys[n.ID] = key
 	}
 	return n
 }
