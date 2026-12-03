@@ -46,6 +46,11 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/observability/requests/in-flight", s.mgmt.GetInFlightRequests)
 
 	v8.GET("/installed", s.mgmt.GetInstalled)
+	v8.POST("/installed/actions/preview", s.mgmt.PreviewInstalledAction)
+	v8.POST("/installed/actions/apply", s.mgmt.ApplyInstalledAction)
+	v8.GET("/installed/backups", s.mgmt.ListInstalledBackups)
+	v8.POST("/installed/backups/restore", s.mgmt.RestoreInstalledBackup)
+	v8.POST("/installed/health", s.mgmt.CheckInstalledHealth)
 
 	v8.GET("/credentials", s.mgmt.ListAuthFiles)
 	v8.POST("/credentials", s.mgmt.UploadAuthFileV8)

@@ -127,6 +127,7 @@ func (s *scanner) node(id, typ, name string) *Node {
 		Reasons: map[string]string{},
 		Facts:   map[string]any{},
 		Flags:   []Flag{},
+		Actions: []Action{},
 	}
 	s.idx[id] = n
 	s.nodes = append(s.nodes, n)
@@ -198,6 +199,7 @@ func (s *scanner) mcpFromMap(servers map[string]any, idPrefix, definedIn string,
 			continue
 		}
 		n := s.mcpNode(idPrefix+name, name, serverFromMap(m), definedIn)
+		n.meta = &nodeMeta{kind: kindMCPOther, name: name, server: m}
 		setup(n)
 		if parent != nil {
 			s.link(parent, n)
@@ -344,6 +346,7 @@ func (s *scanner) marketplacesAndPlugins(c *claudeCtx) {
 		manifest := readMap(filepath.Join(loc, ".claude-plugin", "marketplace.json"))
 
 		m := s.node("mk:"+mk, TypeMarketplace, mk)
+		m.meta = &nodeMeta{kind: kindMarketplace, name: mk}
 		var offered []Offered
 		offeredDesc[mk] = map[string]string{}
 		for _, p := range asList(manifest["plugins"]) {
@@ -435,6 +438,7 @@ func (s *scanner) marketplacesAndPlugins(c *claudeCtx) {
 			scope = "user"
 		}
 		p.Facts["scope"] = scope
+		p.meta = &nodeMeta{kind: kindPlugin, pid: pid, plugin: name, scope: scope}
 		if a := pluginAuthor(pj["author"]); a != "" {
 			p.Facts["author"] = a
 		}
@@ -503,6 +507,7 @@ func (s *scanner) pluginContents(c *claudeCtx, p *Node, pid, name, mk, root stri
 				nm = e.Name()
 			}
 			n := add(TypeSkill, "skill:"+pid+":"+nm, nm, meta["description"])
+			n.meta = &nodeMeta{kind: kindSkillPlugin, pid: pid, plugin: name, name: nm}
 			n.Facts["context_tokens"] = size / 4
 			s.applySkillOverride(n, c.skillFull[name+":"+nm] || c.skillFull[nm])
 		}
@@ -564,6 +569,7 @@ func (s *scanner) pluginContents(c *claudeCtx, p *Node, pid, name, mk, root stri
 		}
 	}
 	s.mcpFromMap(servers, "mcp:"+pid+":", definedIn, p, func(n *Node) {
+		n.meta.kind, n.meta.pid, n.meta.pluginRoot = kindMCPPlugin, pid, root
 		n.inherit(p)
 		n.Facts["marketplace"] = mk
 	})
@@ -612,6 +618,7 @@ func (s *scanner) personalSkills(c *claudeCtx) {
 			nm = filepath.Base(d)
 		}
 		n := s.node("skill:user:"+nm, TypeSkill, nm)
+		n.meta = &nodeMeta{kind: kindSkillUser, name: nm, path: d, root: root}
 		n.Description = truncate(meta["description"], descMax)
 		rel, _ := filepath.Rel(root, d)
 		n.Facts["path"] = d
@@ -705,6 +712,7 @@ func (s *scanner) syncBuckets(c *claudeCtx, acct map[string]any) {
 
 		for _, nm := range names {
 			p := s.node("pl:sync:"+base+":"+nm, TypePlugin, nm)
+			p.meta = &nodeMeta{kind: kindSynced, name: nm}
 			p.inherit(src)
 			p.Facts["copies"] = copies[nm]
 			p.Facts["path"] = filepath.Join(bucket, current[nm])
@@ -729,6 +737,7 @@ func (s *scanner) syncBuckets(c *claudeCtx, acct map[string]any) {
 				nm = filepath.Base(d)
 			}
 			n := s.node("skill:sync:"+base+":"+nm, TypeSkill, nm)
+			n.meta = &nodeMeta{kind: kindSyncedSkill, name: nm}
 			n.inherit(src)
 			n.Description = truncate(meta["description"], descMax)
 			n.Facts["context_tokens"] = size / 4
@@ -770,6 +779,7 @@ func (s *scanner) claudeJSONMCP(cj map[string]any, path string) {
 	}
 	src := s.source("src:claude-json", "Claude Code user config", "local", "config_file", path)
 	s.mcpFromMap(user, "mcp:user:", ".claude.json", src, func(n *Node) {
+		n.meta.kind = kindMCPUser
 		n.Facts["scope"] = "user"
 		n.set(AppClaudeCode, On, ReasonUserMCPConfig)
 		if s.t3 {
@@ -779,6 +789,7 @@ func (s *scanner) claudeJSONMCP(cj map[string]any, path string) {
 	for _, proj := range sortedKeys(projects) {
 		servers := asMap(asMap(projects[proj])["mcpServers"])
 		s.mcpFromMap(servers, "mcp:project:"+proj+":", ".claude.json", src, func(n *Node) {
+			n.meta.kind = kindMCPProject
 			n.Facts["scope"] = "project"
 			n.Facts["path"] = proj
 			n.set(AppClaudeCode, On, ReasonProjectMCPConfig)
@@ -805,6 +816,7 @@ func (s *scanner) desktop() {
 	}
 	src := s.source("src:desktop", "Claude Desktop", "local", "app_config", dir)
 	s.mcpFromMap(servers, "mcp:desktop:", "claude_desktop_config.json", src, func(n *Node) {
+		n.meta.kind = kindMCPDesktop
 		n.set(AppDesktop, On, ReasonDesktopConfig)
 	})
 	for _, e := range exts {
@@ -847,7 +859,14 @@ func (s *scanner) codex() {
 	}
 	src := s.source("src:codex", "Codex", "local", "app_config", dir)
 	for _, nm := range names {
-		n := s.mcpNode("mcp:codex:"+nm, nm, servers[nm], "config.toml")
+		raw := servers[nm]
+		n := s.mcpNode("mcp:codex:"+nm, nm, raw, "config.toml")
+		args := make([]any, len(raw.Args))
+		for i, a := range raw.Args {
+			args[i] = a
+		}
+		n.meta = &nodeMeta{kind: kindMCPOther, name: nm, envUnread: len(raw.EnvKeys) > 0 || len(raw.HeaderKeys) > 0,
+			server: map[string]any{"command": raw.Command, "args": args, "url": raw.URL, "type": raw.Type}}
 		n.set(AppCodex, On, ReasonCodexConfig)
 		s.link(src, n)
 	}

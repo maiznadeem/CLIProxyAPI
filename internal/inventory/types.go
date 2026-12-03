@@ -103,6 +103,40 @@ type Node struct {
 	Flags       []Flag            `json:"flags"`
 	Dupes       []string          `json:"dupes,omitempty"`
 	Offered     []Offered         `json:"offered,omitempty"`
+	Actions     []Action          `json:"actions"`
+
+	meta *nodeMeta // where the node came from, for actions and health; never serialized
+}
+
+// Node kinds held in nodeMeta.
+const (
+	kindPlugin = iota + 1
+	kindSynced
+	kindSkillPlugin
+	kindSkillUser
+	kindSyncedSkill
+	kindMCPUser
+	kindMCPProject
+	kindMCPDesktop
+	kindMCPPlugin
+	kindMCPOther
+	kindMarketplace
+)
+
+// nodeMeta keeps what actions and health checks need to find a node's
+// config again. server is the raw MCP entry and may hold secret values, so
+// it is only ever used to spawn or contact the server, never returned.
+type nodeMeta struct {
+	kind       int
+	pid        string // plugin id name@marketplace
+	plugin     string // plugin name
+	name       string // skill, server or marketplace name
+	scope      string // plugin install scope
+	path       string // personal skill folder
+	root       string // personal skills root
+	server     map[string]any
+	pluginRoot string
+	envUnread  bool // the config's env/header values were not read (Codex TOML)
 }
 
 // Flag is a finding about a node, expressed as a code plus raw parameters.
