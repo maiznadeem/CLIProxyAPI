@@ -220,3 +220,150 @@ func TestParseClaudeUsage_ExtraUsage(t *testing.T) {
 		t.Error("empty disabled_reason should be omitted")
 	}
 }
+
+// fakeClock is a manually advanced clock for backoff tests.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+// scriptedProber returns a Prober whose transport answers from status/headers and counts requests.
+func scriptedProber(clock *fakeClock, interval time.Duration, status *int, headers http.Header, calls *int) *Prober {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		*calls++
+		resp := jsonResponse(*status, claudeUsageBody)
+		if *status == http.StatusTooManyRequests {
+			resp = jsonResponse(*status, `{}`)
+			for k, v := range headers {
+				resp.Header[k] = v
+			}
+		}
+		return resp, nil
+	})}
+	return &Prober{
+		ClientFor: func(context.Context, *coreauth.Auth) *http.Client { return client },
+		Spacing:   -1,
+		Interval:  interval,
+		Now:       clock.now,
+	}
+}
+
+func claudeAuth(id string) *coreauth.Auth {
+	return &coreauth.Auth{ID: id, Provider: "claude", Metadata: map[string]any{"access_token": "tok"}}
+}
+
+func TestProbeAll_SkipsSignedOutAccounts(t *testing.T) {
+	signedOut := claudeAuth("requires-signin")
+	signedOut.RequiresSignIn = true
+	unauthorized := claudeAuth("unauthorized")
+	unauthorized.Status = coreauth.StatusError
+	unauthorized.Unavailable = true
+	unauthorized.LastError = &coreauth.Error{Code: "unauthorized", HTTPStatus: http.StatusUnauthorized}
+	invalidGrant := claudeAuth("invalid-grant")
+	invalidGrant.Disabled = true
+	invalidGrant.Status = coreauth.StatusDisabled
+	invalidGrant.LastError = &coreauth.Error{Code: "invalid_grant", Message: "invalid_grant"}
+	healthy := claudeAuth("healthy")
+
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+	status, calls := http.StatusOK, 0
+	prober := scriptedProber(clock, time.Minute, &status, nil, &calls)
+	sink := &recordingSink{}
+	summary := prober.ProbeAll(context.Background(), []*coreauth.Auth{signedOut, unauthorized, invalidGrant, healthy}, sink)
+	if summary.Probed != 1 || calls != 1 {
+		t.Fatalf("summary = %+v, calls = %d; want only the healthy account probed", summary, calls)
+	}
+	if len(sink.applied) != 1 || sink.applied["healthy"] == nil {
+		t.Fatalf("applied = %v, want only healthy", sink.applied)
+	}
+}
+
+func TestProbeAll_429RetryAfterSeconds(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+	status, calls := http.StatusTooManyRequests, 0
+	prober := scriptedProber(clock, time.Minute, &status, http.Header{"Retry-After": {"120"}}, &calls)
+	auths := []*coreauth.Auth{claudeAuth("a")}
+
+	if s := prober.ProbeAll(context.Background(), auths, nil); s.Failed != 1 || calls != 1 {
+		t.Fatalf("first pass = %+v calls=%d", s, calls)
+	}
+	clock.advance(119 * time.Second)
+	if s := prober.ProbeAll(context.Background(), auths, nil); s.BackedOff != 1 || s.Probed != 0 || calls != 1 {
+		t.Fatalf("inside Retry-After = %+v calls=%d; want skipped", s, calls)
+	}
+	clock.advance(2 * time.Second)
+	status = http.StatusOK
+	if s := prober.ProbeAll(context.Background(), auths, &recordingSink{}); s.Updated != 1 || calls != 2 {
+		t.Fatalf("after Retry-After = %+v calls=%d; want probed again", s, calls)
+	}
+}
+
+func TestProbeAll_429RetryAfterHTTPDate(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0).UTC()}
+	status, calls := http.StatusTooManyRequests, 0
+	retryAt := clock.t.Add(10 * time.Minute).Format(http.TimeFormat)
+	prober := scriptedProber(clock, time.Minute, &status, http.Header{"Retry-After": {retryAt}}, &calls)
+	auths := []*coreauth.Auth{claudeAuth("a")}
+
+	prober.ProbeAll(context.Background(), auths, nil)
+	clock.advance(9 * time.Minute)
+	if s := prober.ProbeAll(context.Background(), auths, nil); s.BackedOff != 1 || calls != 1 {
+		t.Fatalf("inside date = %+v calls=%d; want skipped", s, calls)
+	}
+	clock.advance(61 * time.Second)
+	prober.ProbeAll(context.Background(), auths, nil)
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2 after the HTTP-date passed", calls)
+	}
+}
+
+func TestProbeAll_429BackoffGrowsCapsAndResets(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+	status, calls := http.StatusTooManyRequests, 0
+	prober := scriptedProber(clock, 5*time.Minute, &status, nil, &calls)
+	auths := []*coreauth.Auth{claudeAuth("a")}
+
+	// 5m, 10m, 20m, then capped at 30m.
+	for i, wantDelay := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		before := calls
+		if s := prober.ProbeAll(context.Background(), auths, nil); calls != before+1 || s.Failed != 1 {
+			t.Fatalf("step %d: probe did not run (calls %d -> %d)", i, before, calls)
+		}
+		clock.advance(wantDelay - time.Second)
+		if s := prober.ProbeAll(context.Background(), auths, nil); s.BackedOff != 1 || calls != before+1 {
+			t.Fatalf("step %d: probed before %s elapsed", i, wantDelay)
+		}
+		clock.advance(time.Second)
+	}
+
+	// Success clears the backoff: the next 429 starts from the base interval again.
+	status = http.StatusOK
+	prober.ProbeAll(context.Background(), auths, &recordingSink{})
+	status = http.StatusTooManyRequests
+	before := calls
+	prober.ProbeAll(context.Background(), auths, nil)
+	clock.advance(5*time.Minute - time.Second)
+	prober.ProbeAll(context.Background(), auths, nil)
+	if calls != before+1 {
+		t.Fatalf("calls = %d, want %d (backoff should restart at 5m)", calls, before+1)
+	}
+	clock.advance(time.Second)
+	prober.ProbeAll(context.Background(), auths, nil)
+	if calls != before+2 {
+		t.Fatalf("calls = %d, want %d after base interval", calls, before+2)
+	}
+}
+
+func TestRetryAfterFromHeaders_FallbackAndBounds(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	reset := strconv.FormatInt(now.Add(90*time.Second).Unix(), 10)
+	if got := retryAfterFromHeaders(http.Header{"Anthropic-Ratelimit-Unified-Reset": {reset}}, now); got != 90*time.Second {
+		t.Fatalf("unified reset fallback = %s, want 90s", got)
+	}
+	if got := retryAfterFromHeaders(http.Header{"Retry-After": {"999999999"}}, now); got != maxRetryAfter {
+		t.Fatalf("huge Retry-After = %s, want cap %s", got, maxRetryAfter)
+	}
+	if got := retryAfterFromHeaders(http.Header{"Retry-After": {"garbage"}}, now); got != 0 {
+		t.Fatalf("garbage Retry-After = %s, want 0", got)
+	}
+}

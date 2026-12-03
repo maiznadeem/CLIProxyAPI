@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	gjson "github.com/MoeForge/moego/ojson"
@@ -36,7 +37,32 @@ const (
 	defaultTimeout   = 10 * time.Second
 	defaultSpacing   = 500 * time.Millisecond
 	maxResponseBytes = 1 << 20
+
+	// defaultBackoffBase is the first 429 backoff when Prober.Interval is unset.
+	defaultBackoffBase = 5 * time.Minute
+	// maxBackoff caps exponential backoff (never below the probe interval).
+	maxBackoff = 30 * time.Minute
+	// maxRetryAfter caps a server-provided Retry-After so a bogus value cannot park a credential forever.
+	maxRetryAfter = 24 * time.Hour
 )
+
+// rateLimitedError is returned by Probe for HTTP 429.
+type rateLimitedError struct {
+	retryAfter time.Duration // zero when the response carried no usable hint
+}
+
+func (e *rateLimitedError) Error() string {
+	if e.retryAfter > 0 {
+		return fmt.Sprintf("rate limited (429), retry after %s", e.retryAfter)
+	}
+	return "rate limited (429)"
+}
+
+// backoffState tracks consecutive 429s for one credential.
+type backoffState struct {
+	failures int
+	until    time.Time
+}
 
 // Sink receives probe results. *coreauth.Manager implements it.
 type Sink interface {
@@ -61,6 +87,12 @@ type Prober struct {
 	// ClaudeURL and CodexURL override the endpoints in tests.
 	ClaudeURL string
 	CodexURL  string
+	// Interval is the normal probe interval; it is the first backoff step after a
+	// 429 without Retry-After. Zero uses 5m.
+	Interval time.Duration
+
+	mu      sync.Mutex
+	backoff map[string]*backoffState
 }
 
 // Summary reports the outcome of one probe pass.
@@ -68,12 +100,19 @@ type Summary struct {
 	Probed  int
 	Updated int
 	Failed  int
+	// BackedOff counts credentials skipped because an earlier 429 has not expired.
+	BackedOff int
 }
 
-// Supports reports whether the credential can be probed: an enabled Claude or
-// Codex OAuth credential with an access token.
+// Supports reports whether the credential can be probed: an enabled, signed-in
+// Claude or Codex OAuth credential with an access token. Credentials that need
+// re-login (terminal refresh rejection or an unrecoverable 401) are skipped and
+// keep their last known quota data.
 func Supports(auth *coreauth.Auth) bool {
 	if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled {
+		return false
+	}
+	if auth.RequiresSignIn || coreauth.HasUnauthorizedAuthFailure(auth) || coreauth.HasDisabledInvalidGrantFailure(auth) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
@@ -102,6 +141,10 @@ func (p *Prober) ProbeAll(ctx context.Context, auths []*coreauth.Auth, sink Sink
 		if !Supports(auth) {
 			continue
 		}
+		if p.backedOff(auth.ID) {
+			summary.BackedOff++
+			continue
+		}
 		if !first && !p.wait(ctx) {
 			break
 		}
@@ -110,9 +153,11 @@ func (p *Prober) ProbeAll(ctx context.Context, auths []*coreauth.Auth, sink Sink
 		signals, observedAt, err := p.Probe(ctx, auth)
 		if err != nil {
 			summary.Failed++
+			p.recordFailure(auth.ID, err)
 			log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Warnf("quota probe failed: %v", err)
 			continue
 		}
+		p.recordSuccess(auth.ID)
 		if sink != nil && sink.ApplyQuotaProbeSignals(auth.ID, signals, observedAt) {
 			summary.Updated++
 		}
@@ -174,6 +219,9 @@ func (p *Prober) Probe(ctx context.Context, auth *coreauth.Auth) (map[string]str
 	body, errRead := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if errRead != nil {
 		return nil, time.Time{}, fmt.Errorf("read response: %w", errRead)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, time.Time{}, &rateLimitedError{retryAfter: retryAfterFromHeaders(resp.Header, observedAt)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, time.Time{}, fmt.Errorf("unexpected status %d", resp.StatusCode)
@@ -347,6 +395,76 @@ func (p *Prober) now() time.Time {
 		return p.Now()
 	}
 	return time.Now()
+}
+
+// retryAfterFromHeaders returns how long to wait per Retry-After (seconds or
+// HTTP-date), falling back to an absolute Anthropic-Ratelimit-Unified-Reset
+// (unix seconds). Zero means no usable hint.
+func retryAfterFromHeaders(h http.Header, now time.Time) time.Duration {
+	var d time.Duration
+	if raw := strings.TrimSpace(h.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.ParseFloat(raw, 64); err == nil {
+			if secs > 0 && !math.IsInf(secs, 0) {
+				d = time.Duration(math.Min(secs, maxRetryAfter.Seconds()) * float64(time.Second))
+			}
+		} else if t, err := http.ParseTime(raw); err == nil {
+			d = t.Sub(now)
+		}
+	}
+	if d <= 0 {
+		if secs, err := strconv.ParseInt(strings.TrimSpace(h.Get("Anthropic-Ratelimit-Unified-Reset")), 10, 64); err == nil && secs > 0 {
+			d = time.Unix(secs, 0).Sub(now)
+		}
+	}
+	if d <= 0 {
+		return 0
+	}
+	return min(d, maxRetryAfter)
+}
+
+func (p *Prober) backedOff(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.backoff[id]
+	return st != nil && p.now().Before(st.until)
+}
+
+func (p *Prober) recordSuccess(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.backoff, id)
+}
+
+// recordFailure starts or extends backoff after a 429. Other failures leave it untouched.
+func (p *Prober) recordFailure(id string, err error) {
+	var limited *rateLimitedError
+	if !errors.As(err, &limited) {
+		return
+	}
+	base := p.Interval
+	if base <= 0 {
+		base = defaultBackoffBase
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.backoff == nil {
+		p.backoff = make(map[string]*backoffState)
+	}
+	st := p.backoff[id]
+	if st == nil {
+		st = &backoffState{}
+		p.backoff[id] = st
+	}
+	st.failures++
+	delay := limited.retryAfter
+	if delay <= 0 {
+		delay = base
+		for i := 1; i < st.failures && delay < max(maxBackoff, base); i++ {
+			delay *= 2
+		}
+		delay = min(delay, max(maxBackoff, base))
+	}
+	st.until = p.now().Add(delay)
 }
 
 func (p *Prober) wait(ctx context.Context) bool {

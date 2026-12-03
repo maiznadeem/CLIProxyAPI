@@ -51,7 +51,7 @@ func (s *Service) syncQuotaProbe(cfg *config.Config) {
 	}
 	ctx, cancel := context.WithCancel(s.quotaProbeBase)
 	s.quotaProbe = &quotaProbeLoop{cancel: cancel, interval: interval}
-	prober := &probe.Prober{ClientFor: s.quotaProbeClient}
+	prober := &probe.Prober{ClientFor: s.quotaProbeClient, Interval: interval}
 	manager := s.coreManager
 	log.Infof("soonest-reset quota probe started (interval=%s)", interval)
 	go runQuotaProbeLoop(ctx, prober, manager, interval)
