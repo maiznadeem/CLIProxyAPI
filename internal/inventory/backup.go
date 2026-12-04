@@ -95,11 +95,34 @@ func (e *Engine) backup(nodeID, op, scope string, paths []string, move bool) (st
 	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), b, 0o600); err != nil {
 		return "", err
 	}
+	e.pruneBackups(id)
 	return id, nil
 }
 
-// Backups lists backups newest first, at most 50.
+// maxBackups is how many backups are kept; older ones are deleted when a new
+// one is taken, so the folder cannot grow without limit.
+const maxBackups = 50
+
+// pruneBackups deletes every backup beyond the newest maxBackups, never keep.
+func (e *Engine) pruneBackups(keep string) {
+	all := e.allBackups()
+	for i := maxBackups; i < len(all); i++ {
+		if all[i].ID != keep {
+			_ = os.RemoveAll(filepath.Join(e.o.BackupRoot, all[i].ID))
+		}
+	}
+}
+
+// Backups lists backups newest first, at most maxBackups.
 func (e *Engine) Backups() []BackupInfo {
+	out := e.allBackups()
+	if len(out) > maxBackups {
+		out = out[:maxBackups]
+	}
+	return out
+}
+
+func (e *Engine) allBackups() []BackupInfo {
 	out := []BackupInfo{}
 	ents, err := os.ReadDir(e.o.BackupRoot)
 	if err != nil {
@@ -121,9 +144,6 @@ func (e *Engine) Backups() []BackupInfo {
 		}
 		return out[i].ID > out[j].ID
 	})
-	if len(out) > 50 {
-		out = out[:50]
-	}
 	return out
 }
 

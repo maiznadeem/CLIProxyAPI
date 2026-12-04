@@ -50,6 +50,9 @@ func runLogDirCleaner(ctx context.Context, logDir string, maxBytes int64, protec
 	defer ticker.Stop()
 
 	cleanOnce := func() {
+		if removed := removeStaleRequestLogParts(logDir, time.Now().Add(-staleRequestLogPartsAge)); removed > 0 {
+			log.Debugf("logging: removed %d abandoned request log part folder(s)", removed)
+		}
 		deleted, errClean := enforceLogDirSizeLimit(logDir, maxBytes, protectedPath)
 		if errClean != nil {
 			log.WithError(errClean).Warn("logging: failed to enforce log directory size limit")
@@ -154,6 +157,35 @@ func enforceLogDirSizeLimit(logDir string, maxBytes int64, protectedPath string)
 	}
 
 	return deleted, nil
+}
+
+// staleRequestLogPartsAge is how old a request-log-parts-* temp folder must be
+// before it counts as abandoned. A live request removes its own folder when it
+// finishes; folders left by a crash or restart were never cleaned and are not
+// counted by the size limit, which only looks at log files.
+const staleRequestLogPartsAge = 24 * time.Hour
+
+func removeStaleRequestLogParts(logDir string, cutoff time.Time) int {
+	entries, errRead := os.ReadDir(logDir)
+	if errRead != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "request-log-parts-") {
+			continue
+		}
+		info, errInfo := entry.Info()
+		if errInfo != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if errRemove := os.RemoveAll(filepath.Join(logDir, entry.Name())); errRemove != nil {
+			log.WithError(errRemove).Warnf("logging: failed to remove abandoned request log parts: %s", entry.Name())
+			continue
+		}
+		removed++
+	}
+	return removed
 }
 
 func isLogFileName(name string) bool {
